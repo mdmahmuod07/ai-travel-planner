@@ -8,7 +8,8 @@ from app.services.destination_knowledge import (
     resolve_electrical_standards,
     resolve_transit_and_currency,
     resolve_bilateral_visa,
-    resolve_diplomatic_mission
+    resolve_diplomatic_mission,
+    _normalize_country_name
 )
 
 logger = logging.getLogger("packing_agent")
@@ -22,19 +23,28 @@ class PackingAgent(BaseAgent):
         )
 
     async def process(self, request: TravelRequest, context: Dict[str, Any], log_cb: Optional[Callable[[str, str], Awaitable[None]]] = None) -> Dict[str, Any]:
-        dest_clean = request.destination.strip().title()
+        dest_raw = request.destination.strip()
+        dest_clean = dest_raw.title() if dest_raw == dest_raw.lower() else dest_raw
         dest_lower = request.destination.lower()
-        origin_clean = (request.origin or "Your departure origin").strip().title()
+        orig_raw = (request.origin or "Your departure origin").strip()
+        origin_clean = orig_raw.title() if orig_raw == orig_raw.lower() else orig_raw
+        dest_data = context.get("destination_specialist", {})
+        resolved_geo = context.get("resolved_geo", {})
+        dest_country = dest_data.get("country") or resolved_geo.get("country") or getattr(request, "destination_country", None)
+        origin_country = getattr(request, "origin_country", None)
 
         if log_cb:
             await log_cb(self.agent_id, f"Evaluating climate data, electrical standards, and bilateral visa regulations for {dest_clean} (Origin: {origin_clean})...")
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.25)
 
         # Knowledge-grounded data resolution
-        elec_info = resolve_electrical_standards(request.destination)
-        transit_info = resolve_transit_and_currency(request.destination)
-        visa_info = resolve_bilateral_visa(request.origin, request.destination)
-        mission_info = resolve_diplomatic_mission(request.origin, request.destination)
+        elec_info = resolve_electrical_standards(request.destination, country_hint=dest_country)
+        transit_info = resolve_transit_and_currency(request.destination, country_hint=dest_country)
+        visa_info = resolve_bilateral_visa(request.origin, request.destination, origin_country=origin_country, destination_country=dest_country)
+        mission_info = resolve_diplomatic_mission(request.origin, request.destination, origin_country=origin_country, destination_country=dest_country)
+        norm_orig = _normalize_country_name(origin_country, request.origin)
+        norm_dest = _normalize_country_name(dest_country, request.destination)
+        is_domestic = bool(norm_orig and norm_dest and norm_orig == norm_dest)
 
         system_prompt = (
             "You are an expert travel safety adviser, consular consultant, and packing expert. "
@@ -123,16 +133,27 @@ class PackingAgent(BaseAgent):
                 logger.error(f"Error parsing LLM packing response: {e}")
 
         # Deterministic knowledge-grounded fallback resolution (zero template bleed)
+        doc_items = (
+            [
+                "Government-issued Photo ID (National ID / Aadhaar / Driving License / Passport) for hotel check-in & transit",
+                f"Confirmed accommodation vouchers and flight/train/bus tickets for {dest_clean}",
+                f"Active payment cards, digital payment apps, and modest {transit_info['currency_code']} cash",
+                "Emergency contact card and travel/medical coverage details"
+            ]
+            if is_domestic
+            else [
+                "Original Passport (valid for at least 6 months beyond travel date) & 2 printed photocopies",
+                f"Official Visa Documentation / Approval confirmation for {dest_clean}",
+                "Printed return flight confirmations and confirmed accommodation vouchers for immigration inspection",
+                f"International debit/credit card (activated for international transactions) + modest amount of local currency ({transit_info['currency_code']})",
+                "Comprehensive international travel & medical insurance policy documentation"
+            ]
+        )
+
         checklist = [
             PackingCategory(
                 category_name="Essential Travel Documents & Money",
-                items=[
-                    "Original Passport (valid for at least 6 months beyond travel date) & 2 printed photocopies",
-                    f"Official Visa Documentation / Approval confirmation for {dest_clean}",
-                    "Printed return flight confirmations and confirmed accommodation vouchers for immigration inspection",
-                    f"International debit/credit card (activated for international transactions) + modest amount of local currency ({transit_info['currency_code']})",
-                    "Comprehensive international travel & medical insurance policy documentation"
-                ]
+                items=doc_items
             ),
             PackingCategory(
                 category_name=f"Electrical & Power Adapters ({elec_info['plugs']})",
@@ -146,9 +167,9 @@ class PackingAgent(BaseAgent):
             PackingCategory(
                 category_name="Clothing & Destination Etiquette Apparel",
                 items=[
-                    "Comfortable, supportive walking shoes suitable for exploring historic cobblestones, marble plazas, and urban hills",
-                    "Modest attire covering shoulders and knees (essential when visiting active mosques, cathedrals, and sacred heritage sites)",
-                    "Lightweight scarf or shawl (for women when entering historic places of worship)",
+                    "Comfortable, supportive walking shoes suitable for exploring local streets, markets, and heritage sites",
+                    "Modest, respectful attire covering shoulders and knees when visiting religious or heritage sites",
+                    "Lightweight scarf or shawl for sun protection or sacred places of worship",
                     "Breathable daytime layering pieces plus a versatile evening jacket for temperature shifts",
                     "Compact travel umbrella or lightweight rain shell"
                 ]
@@ -188,7 +209,10 @@ class PackingAgent(BaseAgent):
             ]
 
         tips = TravelSafetyTips(
-            weather_summary=f"Seasonal conditions in {dest_clean} generally feature comfortable touring weather in Spring/Autumn (15°C - 24°C / 59°F - 75°F). Prepare layered clothing for cooler waterfront breezes in the evening.",
+            weather_summary=(
+                f"Live day-by-day temperature, wind, and precipitation outlook for {dest_clean} is displayed directly on your daily schedule via Open-Meteo. "
+                "Prepare versatile layering pieces and weather-appropriate footwear for your travel dates."
+            ),
             visa_and_entry=visa_info,
             local_customs=customs,
             currency_and_payment_tips=(

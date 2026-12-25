@@ -1,11 +1,17 @@
 import React from 'react';
-import { Bookmark, Trash2, Calendar, MapPin, ExternalLink, X } from 'lucide-react';
+import { Bookmark, Trash2, X } from 'lucide-react';
 
 export function saveTripToStorage(plan) {
   if (!plan || !plan.trip_id) return;
   const saved = JSON.parse(localStorage.getItem('ai_travel_saved_trips') || '[]');
-  const exists = saved.some(t => t.trip_id === plan.trip_id);
-  if (!exists) {
+  const existingIdx = saved.findIndex(t => t.trip_id === plan.trip_id);
+  if (existingIdx >= 0) {
+    saved[existingIdx] = {
+      ...plan,
+      saved_at: saved[existingIdx].saved_at || new Date().toLocaleDateString()
+    };
+    localStorage.setItem('ai_travel_saved_trips', JSON.stringify(saved.slice(0, 10)));
+  } else {
     saved.unshift({
       ...plan,
       saved_at: new Date().toLocaleDateString()
@@ -33,6 +39,15 @@ export default function SavedTripsDrawer({ isOpen, onClose, onLoadTrip }) {
     }
   }, [isOpen]);
 
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   const handleDelete = (e, tripId) => {
     e.stopPropagation();
     const updated = deleteSavedTrip(tripId);
@@ -42,8 +57,17 @@ export default function SavedTripsDrawer({ isOpen, onClose, onLoadTrip }) {
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex justify-end transition-opacity">
-      <div className="w-full max-w-md bg-slate-900 border-l border-slate-800 h-full p-6 overflow-y-auto flex flex-col justify-between shadow-2xl">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Saved Itineraries"
+      onClick={onClose}
+      className="fixed inset-0 z-50 bg-slate-950/70 drawer-backdrop backdrop-blur-sm flex justify-end transition-opacity"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-md bg-slate-900 border-l border-slate-800 h-full p-6 overflow-y-auto flex flex-col justify-between shadow-2xl"
+      >
         <div>
           <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-6">
             <div className="flex items-center gap-2">
@@ -51,7 +75,9 @@ export default function SavedTripsDrawer({ isOpen, onClose, onLoadTrip }) {
               <h3 className="text-lg font-bold text-white">Saved Itineraries</h3>
             </div>
             <button
+              type="button"
               onClick={onClose}
+              aria-label="Close saved itineraries"
               className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white transition"
             >
               <X className="w-5 h-5" />
@@ -59,9 +85,9 @@ export default function SavedTripsDrawer({ isOpen, onClose, onLoadTrip }) {
           </div>
 
           {trips.length === 0 ? (
-            <div className="text-center py-12 text-slate-500 text-sm">
+            <div className="text-center py-12 text-slate-400 text-sm">
               <p>No saved trips yet.</p>
-              <p className="text-xs mt-1">Generate a plan and bookmark it to access it anytime!</p>
+              <p className="text-xs mt-1 text-slate-500">Generated trip plans are saved here automatically for quick access.</p>
             </div>
           ) : (
             <div className="space-y-3">
@@ -77,7 +103,7 @@ export default function SavedTripsDrawer({ isOpen, onClose, onLoadTrip }) {
                   <div>
                     <div className="flex items-center gap-2 mb-1">
                       <span className="text-xs font-bold text-sky-400 uppercase tracking-wider">{t.destination}</span>
-                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-700 text-slate-300">
+                      <span className="text-[10px] px-2 py-0.5 rounded bg-slate-800 border border-slate-700/70 text-slate-300 font-semibold">
                         {t.duration_days} Days
                       </span>
                     </div>

@@ -2,10 +2,24 @@ import os
 import json
 import logging
 import traceback
+import contextvars
 import httpx
 from typing import Dict, Any, Optional
 from dotenv import load_dotenv
 from app.config import settings
+
+# Per-request asyncio-safe LLM call counter (mutable box shared across gathered subtasks)
+_llm_tracker_var: contextvars.ContextVar[Optional[Dict[str, int]]] = contextvars.ContextVar("_llm_tracker_var", default=None)
+
+def start_llm_call_tracking() -> Dict[str, int]:
+    tracker = {"count": 0}
+    _llm_tracker_var.set(tracker)
+    return tracker
+
+def record_llm_success() -> None:
+    tracker = _llm_tracker_var.get()
+    if tracker is not None:
+        tracker["count"] += 1
 
 # Ensure environment is reloaded
 load_dotenv()
@@ -94,6 +108,7 @@ class LLMProvider:
                         if text.endswith("```"):
                             text = text[:-3]
                         parsed = json.loads(text.strip())
+                        record_llm_success()
                         logger.info(f"Gemini API call ({model}) succeeded.")
                         return parsed
                     else:
@@ -128,6 +143,7 @@ class LLMProvider:
                     data = response.json()
                     text = data['choices'][0]['message']['content'].strip()
                     parsed = json.loads(text)
+                    record_llm_success()
                     logger.info("OpenAI API call (gpt-4o-mini) succeeded.")
                     return parsed
                 else:

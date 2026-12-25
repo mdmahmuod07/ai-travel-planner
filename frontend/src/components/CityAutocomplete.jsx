@@ -1,58 +1,58 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { MapPin, Loader2, X, Check } from 'lucide-react';
+import { MapPin, Loader2, X, Check, WifiOff, Globe } from 'lucide-react';
+import {
+  POPULATED_FEATURE_CODES,
+  CITY_QUERY_ALIASES,
+  resolveSearchAlias,
+  formatPlaceLabel,
+  matchLocalGazetteer,
+  rankAndDeduplicatePlaces,
+  filterAndRankOpenMeteoResults,
+  filterAndRankPhotonResults,
+  filterAndRankNominatimResults
+} from '../utils/geocoding';
 
-// Built-in offline fallback database of top global destinations
-const POPULAR_DESTINATIONS = [
-  { city: 'Tokyo', country: 'Japan', display: 'Tokyo, Japan' },
-  { city: 'Istanbul', country: 'Turkey', display: 'Istanbul, Turkey' },
-  { city: 'Paris', country: 'France', display: 'Paris, France' },
-  { city: 'London', country: 'United Kingdom', display: 'London, United Kingdom' },
-  { city: 'New York', country: 'United States', display: 'New York, United States' },
-  { city: 'Bangalore', country: 'India', display: 'Bangalore, India' },
-  { city: 'Delhi', country: 'India', display: 'Delhi, India' },
-  { city: 'Mumbai', country: 'India', display: 'Mumbai, India' },
-  { city: 'Rome', country: 'Italy', display: 'Rome, Italy' },
-  { city: 'Dubai', country: 'United Arab Emirates', display: 'Dubai, United Arab Emirates' },
-  { city: 'Bangkok', country: 'Thailand', display: 'Bangkok, Thailand' },
-  { city: 'Singapore', country: 'Singapore', display: 'Singapore, Singapore' },
-  { city: 'Amsterdam', country: 'Netherlands', display: 'Amsterdam, Netherlands' },
-  { city: 'Barcelona', country: 'Spain', display: 'Barcelona, Spain' },
-  { city: 'Kyoto', country: 'Japan', display: 'Kyoto, Japan' },
-  { city: 'Bali', country: 'Indonesia', display: 'Bali, Indonesia' },
-  { city: 'Berlin', country: 'Germany', display: 'Berlin, Germany' },
-  { city: 'Sydney', country: 'Australia', display: 'Sydney, Australia' },
-  { city: 'Toronto', country: 'Canada', display: 'Toronto, Canada' },
-  { city: 'Seoul', country: 'South Korea', display: 'Seoul, South Korea' },
-  { city: 'Cairo', country: 'Egypt', display: 'Cairo, Egypt' },
-  { city: 'Vienna', country: 'Austria', display: 'Vienna, Austria' },
-  { city: 'Prague', country: 'Czech Republic', display: 'Prague, Czech Republic' },
-  { city: 'Athens', country: 'Greece', display: 'Athens, Greece' },
-  { city: 'Lisbon', country: 'Portugal', display: 'Lisbon, Portugal' },
-  { city: 'Ankara', country: 'Turkey', display: 'Ankara, Turkey' },
-  { city: 'Antalya', country: 'Turkey', display: 'Antalya, Turkey' },
-  { city: 'Osaka', country: 'Japan', display: 'Osaka, Japan' }
-];
+export {
+  POPULATED_FEATURE_CODES,
+  CITY_QUERY_ALIASES,
+  resolveSearchAlias,
+  formatPlaceLabel,
+  filterAndRankOpenMeteoResults,
+  filterAndRankPhotonResults,
+  filterAndRankNominatimResults
+};
 
 export default function CityAutocomplete({
   value,
   onChange,
-  placeholder = 'e.g. Istanbul, Turkey',
+  onSelectPlace,
+  placeholder = 'Search any city, town, or village worldwide...',
   required = false,
   icon: Icon = MapPin,
-  iconColor = 'text-sky-400'
+  iconColor = 'text-sky-400',
+  id
 }) {
   const [inputValue, setInputValue] = useState(value || '');
   const [suggestions, setSuggestions] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isOpen, setIsOpen] = useState(false);
+  const [isOfflineFallback, setIsOfflineFallback] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
   const containerRef = useRef(null);
+  const abortControllerRef = useRef(null);
+  const skipNextSearchRef = useRef(false);
+  const listboxId = id ? `${id}-listbox` : undefined;
 
   useEffect(() => {
-    setInputValue(value || '');
+    const incoming = value || '';
+    if (incoming !== inputValue) {
+      skipNextSearchRef.current = true;
+      setInputValue(incoming);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value]);
 
-  // Click outside listener to dismiss popup
+  // Dismiss dropdown on outside click
   useEffect(() => {
     const handleClickOutside = (event) => {
       if (containerRef.current && !containerRef.current.contains(event.target)) {
@@ -63,87 +63,160 @@ export default function CityAutocomplete({
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // 300ms Debounced Nominatim Fetch with Offline Fallback
+  // 300ms debounced worldwide & pan-India geocoding (Open-Meteo + Photon parallel + Nominatim fallback + curated local gazetteer)
   useEffect(() => {
-    const trimmed = inputValue.trim();
-    if (trimmed.length < 2) {
-      setSuggestions([]);
-      setIsOpen(false);
+    if (skipNextSearchRef.current) {
+      skipNextSearchRef.current = false;
       return;
     }
 
+    const trimmed = inputValue.trim();
+    if (trimmed.length < 2) {
+      if (abortControllerRef.current) abortControllerRef.current.abort();
+      setSuggestions([]);
+      setIsOpen(false);
+      setIsLoading(false);
+      setIsOfflineFallback(false);
+      return;
+    }
+
+    const localInstant = matchLocalGazetteer(trimmed);
+    const localInitial = rankAndDeduplicatePlaces(localInstant, trimmed).slice(0, 8);
+    if (localInitial.length > 0) {
+      setSuggestions(localInitial);
+      setHighlightedIndex(-1);
+      setIsOpen(true);
+    }
+
     const timer = setTimeout(async () => {
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const timeoutId = setTimeout(() => controller.abort(), 5500);
+
       setIsLoading(true);
-      try {
-        // First query OpenStreetMap Nominatim
-        const endpoint = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-          trimmed
-        )}&addressdetails=1&limit=6&featuretype=city`;
-        
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 2500); // 2.5s network timeout
+      setIsOfflineFallback(false);
 
-        const response = await fetch(endpoint, {
-          signal: controller.signal,
-          headers: {
-            'Accept-Language': 'en',
-            'User-Agent': 'AITravelPlanner/2.0'
+      const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const aliasedQuery = resolveSearchAlias(trimmed);
+      const queriesToFetch =
+        aliasedQuery.toLowerCase() !== trimmed.toLowerCase()
+          ? [aliasedQuery, trimmed]
+          : [trimmed];
+
+      let onlinePool = [];
+      let anyOnlineSuccess = false;
+
+      const safeJsonFetch = async (url, headers = { Accept: 'application/json' }) => {
+        const res = await fetch(url, { signal: controller.signal, headers });
+        if (!res.ok) return null;
+        const ctype = res.headers.get('content-type') || '';
+        if (!ctype.includes('json')) return null;
+        return await res.json();
+      };
+
+      if (!isBrowserOffline) {
+        try {
+          const omTasks = queriesToFetch.map((qItem) =>
+            safeJsonFetch(
+              `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
+                qItem
+              )}&count=20&language=en&format=json`
+            )
+          );
+          const photonTasks = queriesToFetch.slice(0, 2).map((qItem) =>
+            safeJsonFetch(
+              `https://photon.komoot.io/api/?q=${encodeURIComponent(qItem)}&limit=15&lang=en`
+            )
+          );
+
+          const settled = await Promise.allSettled([...omTasks, ...photonTasks]);
+          if (controller.signal.aborted) {
+            clearTimeout(timeoutId);
+            setIsLoading(false);
+            return;
           }
-        });
-        clearTimeout(timeoutId);
 
-        if (response.ok) {
-          const data = await response.json();
-          if (Array.isArray(data) && data.length > 0) {
-            const parsed = data.map((item) => {
-              const addr = item.address || {};
-              const cityName = addr.city || addr.town || addr.municipality || addr.state || item.name;
-              const countryName = addr.country || '';
-              const fullLabel = countryName ? `${cityName}, ${countryName}` : item.display_name.split(',').slice(0, 2).join(',').trim();
-              return {
-                id: item.place_id || item.osm_id || fullLabel,
-                primary: fullLabel,
-                secondary: item.display_name,
-                lat: parseFloat(item.lat),
-                lng: parseFloat(item.lon)
-              };
-            });
-            setSuggestions(parsed);
-            setIsOpen(true);
+          const rawOm = [];
+          const rawPh = [];
+          settled.slice(0, omTasks.length).forEach((r) => {
+            if (r.status === 'fulfilled' && r.value) {
+              anyOnlineSuccess = true;
+              if (Array.isArray(r.value.results)) rawOm.push(...r.value.results);
+            }
+          });
+          settled.slice(omTasks.length).forEach((r) => {
+            if (r.status === 'fulfilled' && r.value) {
+              anyOnlineSuccess = true;
+              if (Array.isArray(r.value.features)) rawPh.push(...r.value.features);
+            }
+          });
+
+          const omParsed = filterAndRankOpenMeteoResults(rawOm, trimmed);
+          const phParsed = filterAndRankPhotonResults(rawPh, trimmed);
+          onlinePool = [...omParsed, ...phParsed];
+
+          // 3. Fallback: OpenStreetMap Nominatim when primary APIs return zero populated hits (e.g. tiny villages/valleys)
+          if (onlinePool.length === 0) {
+            try {
+              const nomData = await safeJsonFetch(
+                `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(
+                  aliasedQuery
+                )}&format=jsonv2&addressdetails=1&limit=10&accept-language=en`
+              );
+              if (Array.isArray(nomData)) {
+                anyOnlineSuccess = true;
+                onlinePool = filterAndRankNominatimResults(nomData, trimmed);
+              }
+            } catch {
+              // Ignore Nominatim fallback failures gracefully
+            }
+          }
+        } catch (err) {
+          if (err?.name === 'AbortError' && controller.signal.aborted) {
+            clearTimeout(timeoutId);
             setIsLoading(false);
             return;
           }
         }
-      } catch (err) {
-        // Network or CORS or rate-limit or abort: fall through to offline database
       }
 
-      // Offline instant fallback search
-      const qLower = trimmed.toLowerCase();
-      const matched = POPULAR_DESTINATIONS.filter(
-        (p) =>
-          p.city.toLowerCase().includes(qLower) ||
-          p.country.toLowerCase().includes(qLower) ||
-          p.display.toLowerCase().includes(qLower)
-      ).slice(0, 5).map((p) => ({
-        id: p.display,
-        primary: p.display,
-        secondary: `${p.city}, ${p.country}`
-      }));
+      clearTimeout(timeoutId);
+      if (controller.signal.aborted) {
+        setIsLoading(false);
+        return;
+      }
 
-      setSuggestions(matched);
-      setIsOpen(matched.length > 0);
+      const merged = rankAndDeduplicatePlaces([...localInstant, ...onlinePool], trimmed).slice(0, 10);
+      const showOffline = isBrowserOffline || (!anyOnlineSuccess && onlinePool.length === 0);
+
+      setSuggestions(merged);
+      setHighlightedIndex(-1);
+      setIsOfflineFallback(showOffline);
+      setIsOpen(merged.length > 0 || showOffline);
       setIsLoading(false);
     }, 300);
 
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+      }
+    };
   }, [inputValue]);
 
   const handleSelect = (item) => {
+    skipNextSearchRef.current = true;
     const selectedText = item.primary;
     setInputValue(selectedText);
     onChange(selectedText);
+    if (onSelectPlace) {
+      onSelectPlace(item);
+    }
     setIsOpen(false);
+    setHighlightedIndex(-1);
     setSuggestions([]);
   };
 
@@ -151,11 +224,23 @@ export default function CityAutocomplete({
     const val = e.target.value;
     setInputValue(val);
     onChange(val);
-    setIsOpen(true);
+    if (onSelectPlace) {
+      onSelectPlace(null);
+    }
+    if (val.trim().length >= 2) {
+      setIsOpen(true);
+    } else {
+      setIsOpen(false);
+    }
   };
 
   const handleKeyDown = (e) => {
-    if (!isOpen || suggestions.length === 0) return;
+    if (!isOpen || suggestions.length === 0) {
+      if (e.key === 'Escape') {
+        setIsOpen(false);
+      }
+      return;
+    }
 
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -167,25 +252,37 @@ export default function CityAutocomplete({
       if (highlightedIndex >= 0 && highlightedIndex < suggestions.length) {
         e.preventDefault();
         handleSelect(suggestions[highlightedIndex]);
+      } else {
+        setIsOpen(false);
       }
     } else if (e.key === 'Escape') {
+      e.preventDefault();
       setIsOpen(false);
+      setHighlightedIndex(-1);
     }
   };
 
   const handleClear = () => {
+    skipNextSearchRef.current = true;
+    if (abortControllerRef.current) abortControllerRef.current.abort();
     setInputValue('');
     onChange('');
+    if (onSelectPlace) {
+      onSelectPlace(null);
+    }
     setSuggestions([]);
     setIsOpen(false);
+    setHighlightedIndex(-1);
+    setIsOfflineFallback(false);
   };
 
   return (
     <div ref={containerRef} className="relative w-full">
       <div className="relative">
         <Icon className={`w-5 h-5 ${iconColor} absolute left-3 top-3 pointer-events-none`} />
-        
+
         <input
+          id={id}
           type="text"
           required={required}
           value={inputValue}
@@ -196,16 +293,21 @@ export default function CityAutocomplete({
           onKeyDown={handleKeyDown}
           placeholder={placeholder}
           autoComplete="off"
-          className="w-full bg-slate-900 border border-slate-700 rounded-xl py-2.5 pl-10 pr-9 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 transition text-sm shadow-inner"
+          role="combobox"
+          aria-expanded={isOpen}
+          aria-autocomplete="list"
+          aria-controls={listboxId}
+          className="w-full bg-slate-900 border border-slate-700 rounded-xl py-2.5 pl-10 pr-9 text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500/40 transition text-sm shadow-inner"
         />
 
         <div className="absolute right-2.5 top-2.5 flex items-center space-x-1">
-          {isLoading && <Loader2 className="w-4 h-4 text-sky-400 animate-spin" />}
+          {isLoading && <Loader2 className="w-4 h-4 text-sky-400 animate-spin" aria-label="Searching places" />}
           {inputValue && !isLoading && (
             <button
               type="button"
               onClick={handleClear}
-              className="text-slate-500 hover:text-slate-300 p-0.5 rounded transition"
+              aria-label="Clear location"
+              className="text-slate-500 hover:text-slate-300 p-0.5 rounded transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500"
             >
               <X className="w-4 h-4" />
             </button>
@@ -214,37 +316,57 @@ export default function CityAutocomplete({
       </div>
 
       {/* Dropdown Suggestions */}
-      {isOpen && suggestions.length > 0 && (
-        <ul className="absolute z-50 left-0 right-0 mt-1.5 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl max-h-60 overflow-y-auto divide-y divide-slate-800 text-sm">
-          {suggestions.map((item, idx) => {
-            const isHighlighted = idx === highlightedIndex;
-            const isSelected = item.primary.toLowerCase() === inputValue.toLowerCase();
-            return (
-              <li
-                key={item.id || idx}
-                onMouseDown={(e) => {
-                  e.preventDefault(); // prevents blur before click
-                  handleSelect(item);
-                }}
-                onMouseEnter={() => setHighlightedIndex(idx)}
-                className={`px-3.5 py-2.5 cursor-pointer flex items-center justify-between transition ${
-                  isHighlighted ? 'bg-sky-950/70 text-sky-200' : 'text-slate-200 hover:bg-slate-800/80'
-                }`}
-              >
-                <div className="flex items-center space-x-2.5 overflow-hidden">
-                  <MapPin className={`w-4 h-4 shrink-0 ${isHighlighted ? 'text-sky-400' : 'text-slate-500'}`} />
-                  <div className="truncate">
-                    <span className="font-semibold text-slate-100">{item.primary}</span>
-                    {item.secondary && item.secondary !== item.primary && (
-                      <span className="block text-[11px] text-slate-400 truncate mt-0.5">{item.secondary}</span>
-                    )}
-                  </div>
-                </div>
-                {isSelected && <Check className="w-4 h-4 text-emerald-400 shrink-0 ml-2" />}
-              </li>
-            );
-          })}
-        </ul>
+      {isOpen && (suggestions.length > 0 || isOfflineFallback) && (
+        <div className="absolute z-50 left-0 right-0 mt-1.5 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl overflow-hidden">
+          <div className="px-3 py-1.5 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            {isOfflineFallback ? (
+              <span className="inline-flex items-center gap-1 text-amber-300">
+                <WifiOff className="w-3 h-3" /> Offline list
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-sky-400">
+                <Globe className="w-3 h-3" /> Cities &amp; Towns
+              </span>
+            )}
+            <span className="text-slate-500 font-normal normal-case">
+              ↑↓ navigate • Enter select
+            </span>
+          </div>
+
+          {suggestions.length > 0 ? (
+            <ul id={listboxId} role="listbox" className="max-h-60 overflow-y-auto divide-y divide-slate-800 text-sm">
+              {suggestions.map((item, idx) => {
+                const isHighlighted = idx === highlightedIndex;
+                const isSelected = item.primary.toLowerCase() === inputValue.toLowerCase();
+                return (
+                  <li
+                    key={item.id || idx}
+                    role="option"
+                    aria-selected={isHighlighted}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      handleSelect(item);
+                    }}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                    className={`px-3.5 py-2.5 cursor-pointer flex items-center justify-between transition ${
+                      isHighlighted ? 'bg-sky-950/70 text-sky-200' : 'text-slate-200 hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <div className="flex items-center space-x-2.5 overflow-hidden">
+                      <MapPin className={`w-4 h-4 shrink-0 ${isHighlighted ? 'text-sky-400' : 'text-slate-500'}`} />
+                      <span className="font-semibold text-slate-100 truncate">{item.primary}</span>
+                    </div>
+                    {isSelected && <Check className="w-4 h-4 text-emerald-400 shrink-0 ml-2" />}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <div className="px-3.5 py-3 text-xs text-slate-400">
+              No matching city in offline list. Press Enter to use &ldquo;{inputValue.trim()}&rdquo;.
+            </div>
+          )}
+        </div>
       )}
     </div>
   );

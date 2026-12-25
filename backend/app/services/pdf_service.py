@@ -1,4 +1,3 @@
-import io
 from app.schemas.travel import TravelPlanResponse
 
 def generate_markdown_plan(plan: TravelPlanResponse) -> str:
@@ -32,7 +31,8 @@ def generate_markdown_plan(plan: TravelPlanResponse) -> str:
     for acc in plan.accommodations:
         md.append(f"### {acc.name} ({acc.rating})")
         md.append(f"- **Type:** {acc.type} | **Location:** {acc.neighborhood}")
-        md.append(f"- **Price:** {acc.price_per_night} / night")
+        price_str = acc.price_per_night if "/ night" in acc.price_per_night.lower() else f"{acc.price_per_night} / night"
+        md.append(f"- **Price:** {price_str}")
         md.append(f"- **Why recommended:** {acc.why_recommended}\n")
 
     md.append("## Dining & Culinary Guide")

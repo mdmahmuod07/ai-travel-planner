@@ -15,6 +15,15 @@ import {
 } from 'lucide-react';
 
 export default function AgentTelemetryDrawer({ isOpen, onClose, logs = [], tripId, destination }) {
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isOpen, onClose]);
+
   if (!isOpen) return null;
 
   const agentNodes = [
@@ -58,15 +67,20 @@ export default function AgentTelemetryDrawer({ isOpen, onClose, logs = [], tripI
       name: 'Packing & Safety Specialist',
       icon: ShieldCheck,
       color: 'bg-purple-600',
-      description: 'Pre-approved visa laws, official 110/119 hotlines & embassy info'
+      description: 'Bilateral visa laws, electrical standards, transit cards & diplomatic missions'
     }
   ];
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden flex justify-end print:hidden">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Agent Orchestration Telemetry"
+      className="fixed inset-0 z-50 overflow-hidden flex justify-end print:hidden"
+    >
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-slate-950/70 backdrop-blur-sm transition-opacity"
+        className="fixed inset-0 bg-slate-950/70 drawer-backdrop backdrop-blur-sm transition-opacity"
         onClick={onClose}
       />
 
@@ -167,7 +181,7 @@ export default function AgentTelemetryDrawer({ isOpen, onClose, logs = [], tripI
               </div>
               <div className="p-2.5 rounded-lg bg-purple-500/10 border border-purple-500/20 text-purple-300 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-purple-400 shrink-0" />
-                <span>Consular accuracy: Pre-approved visa verified; official 110 &amp; 119 numbers</span>
+                <span>Consular &amp; Infrastructure accuracy: Bilateral visa laws, power specs &amp; transit cards verified</span>
               </div>
               <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/20 text-rose-300 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-rose-400 shrink-0" />

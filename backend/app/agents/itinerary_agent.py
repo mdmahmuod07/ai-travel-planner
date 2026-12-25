@@ -1,11 +1,12 @@
 import asyncio
 import logging
+import re
 from typing import Dict, Any, List, Optional, Callable, Awaitable
 from app.agents.base_agent import BaseAgent
-from app.schemas.travel import TravelRequest, DayItinerary, ActivityItem
+from app.schemas.travel import TravelRequest, DayItinerary, ActivityItem, BudgetBreakdown
 from app.services.llm_factory import llm_provider
-from app.agents.destination_agent import get_city_lat_lng, get_jittered_coords
-from app.services.destination_knowledge import AUTHENTIC_DESTINATIONS
+from app.agents.destination_agent import get_city_lat_lng, sanitize_coords, is_valid_coord_pair, extract_short_city
+from app.services.destination_knowledge import AUTHENTIC_DESTINATIONS, get_authentic_destination
 
 logger = logging.getLogger("itinerary_agent")
 
@@ -40,12 +41,108 @@ def format_currency_amount(amount: float, currency: str) -> str:
     else:
         return f"{curr} {int(round(amount)):,}"
 
+def parse_currency_amount(text: Optional[str]) -> float:
+    """Parses numeric currency amount from formatted strings (e.g. '₹15,000', '$120', 'Free')."""
+    if not text:
+        return 0.0
+    s = str(text).strip()
+    if s.lower() in {"free", "complimentary", "n/a", "none"}:
+        return 0.0
+    matches = re.findall(r"[\d,]+(?:\.\d+)?", s)
+    if not matches:
+        return 0.0
+    nums: List[float] = []
+    for m in matches:
+        try:
+            nums.append(float(m.replace(",", "")))
+        except ValueError:
+            pass
+    if not nums:
+        return 0.0
+    return nums[0] if len(nums) == 1 else sum(nums) / len(nums)
+
+def reconcile_activity_costs(
+    days: List[DayItinerary],
+    budget_breakdown: Optional[BudgetBreakdown]
+) -> List[DayItinerary]:
+    """
+    Reconciles individual activity slot costs so their total across all days stays
+    strictly within BudgetBreakdown.activities_and_tours (and daily_estimated_cost stays coherent).
+    """
+    if not days or not budget_breakdown:
+        return days
+
+    currency = (budget_breakdown.currency or "INR").upper()
+    cap = parse_currency_amount(budget_breakdown.activities_and_tours)
+    if cap <= 0:
+        return days
+
+    all_acts: List[ActivityItem] = [act for day in days for act in day.activities]
+    n = len(all_acts)
+    if n == 0:
+        return days
+
+    raw_costs = [max(0.0, parse_currency_amount(act.estimated_cost)) for act in all_acts]
+    cur_sum = sum(raw_costs)
+
+    if cur_sum <= 0:
+        per_slot = int(cap // n)
+        new_costs = [per_slot for _ in range(n)]
+    elif cur_sum > cap:
+        avg_slot = cap / n
+        if currency == "INR" and avg_slot >= 200:
+            step = 50
+        elif avg_slot >= 50:
+            step = 10
+        elif avg_slot >= 20:
+            step = 5
+        else:
+            step = 1
+
+        new_costs = []
+        for c in raw_costs:
+            scaled = int((c * cap / cur_sum) + 1e-9)
+            rounded = (scaled // step) * step if step > 1 else scaled
+            new_costs.append(max(0, rounded))
+
+        # Safety trim in case of rounding edge cases
+        idx = n - 1
+        while sum(new_costs) > cap and idx >= 0:
+            excess = int(sum(new_costs) - cap)
+            if new_costs[idx] > 0:
+                deduct = min(new_costs[idx], excess)
+                new_costs[idx] -= deduct
+            idx -= 1
+    else:
+        new_costs = [int(round(c)) for c in raw_costs]
+
+    ptr = 0
+    total_est = parse_currency_amount(budget_breakdown.total_estimated)
+    lodging_est = parse_currency_amount(budget_breakdown.accommodation)
+    days_count = max(1, len(days))
+    non_lodging_daily = max(0.0, total_est - lodging_est) / days_count
+
+    for day in days:
+        day_act_sum = 0
+        for act in day.activities:
+            c_val = new_costs[ptr]
+            ptr += 1
+            day_act_sum += c_val
+            act.estimated_cost = format_currency_amount(c_val, currency)
+
+        if total_est > 0:
+            low_d = max(day_act_sum, round(non_lodging_daily * 0.85))
+            high_d = max(low_d, round(non_lodging_daily * 1.10))
+            day.daily_estimated_cost = f"{format_currency_amount(low_d, currency)} - {format_currency_amount(high_d, currency)}"
+
+    return days
+
 def enforce_zero_repetition(
     days: List[DayItinerary],
     destination: str,
     currency: str,
-    base_lat: float,
-    base_lng: float,
+    base_lat: Optional[float],
+    base_lng: Optional[float],
     available_catalog: Optional[List[Dict[str, Any]]] = None
 ) -> List[DayItinerary]:
     """
@@ -55,9 +152,19 @@ def enforce_zero_repetition(
     is added to that day's summary.
     """
     seen_venues = set()
-    dest_clean = destination.strip().title()
+    dest_raw = destination.strip()
+    dest_clean = dest_raw.title() if dest_raw == dest_raw.lower() else dest_raw
+    short_city = extract_short_city(dest_clean)
+    has_valid_base = is_valid_coord_pair(base_lat, base_lng)
 
-    # Reserve pool from catalog
+    # Preserve locked venues first so unlocked duplicates yield to locked must-visit stops
+    locked_venue_keys = {
+        (act.venue_name or act.title).strip().lower()
+        for d in days for act in d.activities
+        if getattr(act, "locked", False)
+    }
+
+    # Reserve pool from catalog / Wikipedia POIs
     unused_catalog = []
     if available_catalog:
         used_names = {
@@ -69,80 +176,96 @@ def enforce_zero_repetition(
             if (item.get("venue_name") or item.get("title", "")).strip().lower() not in used_names
         ]
 
-    # Additional generic unique pool
+    # Culturally neutral reserve pool (used only if catalog/Wikipedia POIs are exhausted)
     extra_reserve_venues = [
-        (f"National Botanical Conservatory & Herbarium of {dest_clean}", "National Botanical Conservatory", "Botanical Quarter", "Nature & Botany", 0.007, -0.005),
-        (f"Historic Astronomical Observatory & Science Pavilion", "Royal Observatory & Planetarium", "Observatory Hill", "Science & Astronomy", -0.007, 0.006),
-        (f"Decorative Arts & Textile Tapestry Museum of {dest_clean}", "Museum of Decorative Arts", "Arts Quarter", "Arts & Crafts", 0.005, 0.007),
-        (f"Ancient City Gate & Defensive Bastion Ramparts", "Historic City Gate & Wall Bastion", "Ancient City Walls", "Historic Architecture", -0.008, -0.003),
-        (f"Old Town Porcelain & Ceramic Artisan Courtyard", "Ceramic Heritage Courtyard", "Artisan Guild Alley", "Crafts & Design", 0.006, -0.007),
-        (f"Sculpture Garden & Contemporary Photography Pavilion", "Photography & Sculpture Pavilion", "Cultural Quarter", "Photography & Art", -0.005, -0.006),
-        (f"Highland Belvedere & Sunset Panoramic Vista in {dest_clean}", "Panoramic Belvedere Overlook", "Highland Belvedere", "Scenic Overlook", 0.008, 0.004)
+        (f"Botanical & Nature Walk in {short_city}", f"{short_city} Botanical Gardens", "Garden Area", "Nature & Botany", 0.007, -0.005),
+        (f"Science & Heritage Discovery in {short_city}", f"{short_city} Science & Heritage Center", "Central District", "Science & Culture", -0.007, 0.006),
+        (f"Handicrafts & Textiles Quarter in {short_city}", f"{short_city} Artisan Cooperative", "Craft Market", "Arts & Crafts", 0.005, 0.007),
+        (f"Old Town Heritage Gates & Lanes in {short_city}", f"{short_city} Old Town Quarter", "Old Town", "Historic Walk", -0.008, -0.003),
+        (f"Pottery & Local Craft Workshops in {short_city}", f"{short_city} Craft Workshops", "Artisan Lane", "Crafts & Design", 0.006, -0.007),
+        (f"Public Art & Cultural Pavilion in {short_city}", f"{short_city} Cultural Pavilion", "Civic Quarter", "Arts & Culture", -0.005, -0.006),
+        (f"Scenic Viewpoint & Sunset Walk in {short_city}", f"{short_city} Scenic Viewpoint", "Highland Area", "Scenic Views", 0.008, 0.004),
+        (f"Civic Clock Tower & Main Square in {short_city}", f"{short_city} Main Square", "Central Square", "Architecture & Walk", -0.004, 0.008),
+        (f"Regional Folk Heritage & Music House in {short_city}", f"{short_city} Folk Heritage House", "Cultural District", "Music & Culture", 0.007, 0.003),
+        (f"Morning Produce Market Walk in {short_city}", f"{short_city} Morning Market", "Market Area", "Local Food & Markets", -0.006, 0.002),
+        (f"Shaded Parkland & Walking Trail in {short_city}", f"{short_city} Parkland Trail", "Greenbelt Park", "Nature & Outdoors", 0.002, -0.008),
+        (f"Bookshop & Student Quarter Stroll in {short_city}", f"{short_city} Bookshop Quarter", "Library District", "Culture & Reading", -0.003, 0.006),
+        (f"Local Sweet & Tea Tasting Walk in {short_city}", f"{short_city} Tea & Sweets Lane", "Bazaar Quarter", "Culinary Walk", 0.004, 0.005),
+        (f"Community Cultural Library & Reading Hall in {short_city}", f"{short_city} Public Library", "Civic Center", "Heritage & Learning", -0.005, 0.003),
+        (f"Evening Street Food & Snack Promenade in {short_city}", f"{short_city} Evening Food Street", "Food Street", "Local Gastronomy", 0.003, -0.006),
     ]
     reserve_idx = 0
 
     for day in days:
         unique_acts: List[ActivityItem] = []
-        has_duplicates_in_day = False
 
         for act in day.activities:
+            s_lat, s_lng = sanitize_coords(act.lat, act.lng, base_lat, base_lng)
+            act.lat = s_lat
+            act.lng = s_lng
             v_key = (act.venue_name or act.title).strip().lower()
+            is_locked = bool(getattr(act, "locked", False))
 
-            if v_key in seen_venues:
-                has_duplicates_in_day = True
+            if (v_key in seen_venues) or (not is_locked and v_key in locked_venue_keys):
                 replacement_item: Optional[ActivityItem] = None
 
-                # 1. Try unused authentic catalog
+                # 1. Try unused authentic catalog or Wikipedia POIs
                 if unused_catalog:
                     cand = unused_catalog.pop(0)
-                    seen_venues.add((cand.get("venue_name") or cand.get("title", "")).strip().lower())
+                    c_name = (cand.get("venue_name") or cand.get("title") or cand.get("name", "")).strip()
+                    c_title = (cand.get("title") or cand.get("name") or c_name).strip()
+                    seen_venues.add(c_name.lower())
+                    c_lat, c_lng = sanitize_coords(cand.get("lat"), cand.get("lng"), base_lat, base_lng)
+                    c_area = cand.get("neighborhood") or cand.get("area") or short_city
                     replacement_item = ActivityItem(
                         time_slot=act.time_slot,
-                        title=cand["title"],
-                        venue_name=cand["venue_name"],
-                        neighborhood=cand["neighborhood"],
-                        location=cand["location"],
-                        search_query=cand["search_query"],
+                        title=c_title,
+                        venue_name=c_name,
+                        neighborhood=c_area,
+                        location=cand.get("location") or f"{c_area}, {short_city}",
+                        search_query=cand.get("search_query") or f"{c_name}, {short_city}",
                         duration=cand.get("duration", "2 hours"),
                         estimated_cost=format_currency_amount(1500 if currency == "INR" else 20, currency),
-                        description=cand["description"],
+                        description=cand.get("description") or f"Explore {c_name} in {short_city}.",
                         tips=cand.get("tips"),
                         category=cand.get("category", "Sightseeing"),
-                        lat=cand["lat"],
-                        lng=cand["lng"]
+                        lat=c_lat,
+                        lng=c_lng
                     )
-                # 2. Try extra reserve venues
-                elif reserve_idx < len(extra_reserve_venues):
-                    t_title, t_venue, t_area, t_cat, t_lat_off, t_lng_off = extra_reserve_venues[reserve_idx]
-                    reserve_idx += 1
-                    seen_venues.add(t_venue.strip().lower())
-                    replacement_item = ActivityItem(
-                        time_slot=act.time_slot,
-                        title=t_title,
-                        venue_name=t_venue,
-                        neighborhood=t_area,
-                        location=f"{t_area}, {dest_clean}",
-                        search_query=f"{t_venue}, {dest_clean}",
-                        duration="2 hours",
-                        estimated_cost=format_currency_amount(1200 if currency == "INR" else 15, currency),
-                        description=f"Explore the authentic cultural heritage and displays at {t_venue}.",
-                        tips="A peaceful venue ideal for exploring at an unhurried pace.",
-                        category=t_cat,
-                        lat=round(base_lat + t_lat_off, 5),
-                        lng=round(base_lng + t_lng_off, 5)
-                    )
+                # 2. Try extra neutral reserve venues
+                if not replacement_item:
+                    while reserve_idx < len(extra_reserve_venues):
+                        t_title, t_venue, t_area, t_cat, t_lat_off, t_lng_off = extra_reserve_venues[reserve_idx]
+                        reserve_idx += 1
+                        r_key = t_venue.strip().lower()
+                        if r_key in seen_venues:
+                            continue
+                        seen_venues.add(r_key)
+                        r_lat = round(float(base_lat) + t_lat_off, 5) if has_valid_base else None
+                        r_lng = round(float(base_lng) + t_lng_off, 5) if has_valid_base else None
+                        replacement_item = ActivityItem(
+                            time_slot=act.time_slot,
+                            title=t_title,
+                            venue_name=t_venue,
+                            neighborhood=t_area,
+                            location=f"{t_area}, {short_city}",
+                            search_query=f"{t_venue}",
+                            duration="2 hours",
+                            estimated_cost=format_currency_amount(1200 if currency == "INR" else 15, currency),
+                            description=f"Explore local life and neighborhood heritage around {t_area} in {short_city}.",
+                            tips="A calm area ideal for exploring at an unhurried pace.",
+                            category=t_cat,
+                            lat=r_lat,
+                            lng=r_lng
+                        )
+                        break
 
                 if replacement_item:
                     unique_acts.append(replacement_item)
                 else:
-                    # Genuinely exhausted distinct venues for a very compact town/destination
-                    apology_note = f" (Note: We apologize, but given the compact size of {dest_clean}, fewer distinct landmarks are available. Today emphasizes leisurely immersion and local neighborhood pacing.)"
+                    apology_note = f" (Unique landmarks for {short_city} are scheduled across earlier days; remaining time is left flexible for local leisure.)"
                     if apology_note not in day.summary:
                         day.summary += apology_note
-                    # Add unique slot marker so title remains distinct
-                    act_copy = act.model_copy()
-                    act_copy.title = f"{act.title} - Extended Leisure Discovery"
-                    unique_acts.append(act_copy)
             else:
                 seen_venues.add(v_key)
                 unique_acts.append(act)
@@ -161,11 +284,17 @@ class ItineraryAgent(BaseAgent):
 
     async def process(self, request: TravelRequest, context: Dict[str, Any], log_cb: Optional[Callable[[str, str], Awaitable[None]]] = None) -> List[DayItinerary]:
         dest_data = context.get("destination_specialist", {})
+        resolved_geo = context.get("resolved_geo", {})
         landmarks = dest_data.get("landmarks", [])
-        base_lat, base_lng = dest_data.get("base_coords", get_city_lat_lng(request.destination))
+        base_pair = dest_data.get("base_coords") or (
+            (resolved_geo.get("lat"), resolved_geo.get("lng"))
+            if is_valid_coord_pair(resolved_geo.get("lat"), resolved_geo.get("lng"))
+            else get_city_lat_lng(request.destination)
+        )
+        base_lat, base_lng = base_pair if base_pair else (None, None)
         currency = getattr(request, "currency", "INR") or "INR"
-        dest_clean = request.destination.strip().title()
-        dest_lower = request.destination.lower()
+        dest_raw = request.destination.strip()
+        dest_clean = dest_raw.title() if dest_raw == dest_raw.lower() else dest_raw
 
         if log_cb:
             await log_cb(self.agent_id, f"Structuring {request.duration_days}-day itinerary with authentic neighborhood clustering in {currency}...")
@@ -205,12 +334,14 @@ class ItineraryAgent(BaseAgent):
             await log_cb(self.agent_id, f"Geographic routing complete. {request.duration_days} days scheduled with verified venue metadata.")
             await asyncio.sleep(0.3)
 
+        matched_auth = get_authentic_destination(request.destination)
         matched_key = None
-        for key in AUTHENTIC_DESTINATIONS:
-            if key in dest_lower:
-                matched_key = key
-                break
-        catalog = AUTHENTIC_DESTINATIONS[matched_key]["landmarks"] if matched_key else None
+        if matched_auth:
+            for key, val in AUTHENTIC_DESTINATIONS.items():
+                if val is matched_auth:
+                    matched_key = key
+                    break
+        catalog = matched_auth["landmarks"] if matched_auth else None
 
         if llm_result and "itinerary" in llm_result:
             try:
@@ -219,10 +350,9 @@ class ItineraryAgent(BaseAgent):
                     acts = []
                     for a in d.get("activities", []):
                         a_copy = dict(a)
-                        if not a_copy.get("lat") or not a_copy.get("lng"):
-                            lat, lng = get_jittered_coords(base_lat, base_lng)
-                            a_copy["lat"] = lat
-                            a_copy["lng"] = lng
+                        lat, lng = sanitize_coords(a_copy.get("lat"), a_copy.get("lng"), base_lat, base_lng)
+                        a_copy["lat"] = lat
+                        a_copy["lng"] = lng
                         if not a_copy.get("venue_name"):
                             a_copy["venue_name"] = a_copy.get("title", "")
                         if not a_copy.get("search_query"):
@@ -255,11 +385,11 @@ class ItineraryAgent(BaseAgent):
         days_count = request.duration_days
 
         if request.target_budget and request.target_budget > 0:
-            daily_act_budget = (request.target_budget / max(1, days_count)) * 0.45
-            daily_cost_str = f"{format_currency_amount(daily_act_budget * 0.8, currency)} - {format_currency_amount(daily_act_budget * 1.15, currency)}"
+            non_lodging_daily = (request.target_budget * 0.60) / max(1, days_count)
+            daily_cost_str = f"{format_currency_amount(non_lodging_daily * 0.85, currency)} - {format_currency_amount(non_lodging_daily * 1.10, currency)}"
         else:
             base_daily = 3500.0 if currency == "INR" else 45.0
-            daily_cost_str = f"{format_currency_amount(base_daily * 0.8, currency)} - {format_currency_amount(base_daily * 1.2, currency)}"
+            daily_cost_str = f"{format_currency_amount(base_daily * 0.85, currency)} - {format_currency_amount(base_daily * 1.10, currency)}"
 
         # -------------------------------------------------------------
         # 1. Authentic Master Schedule: Paris, France (15 Unique Iconic Venues)
@@ -523,108 +653,128 @@ class ItineraryAgent(BaseAgent):
             return enforce_zero_repetition(generated_days, request.destination, currency, base_lat, base_lng, catalog)
 
         # -------------------------------------------------------------
-        # 4. Universal Destination-Agnostic Schedule (15 Distinct Venues)
+        # 4. Real-POI & Culturally Neutral Schedule for Any Global City
         # -------------------------------------------------------------
+        short_city = extract_short_city(dest_clean)
+        poi_queue = [
+            dict(lm)
+            for lm in (landmarks or [])
+            if isinstance(lm, dict) and (lm.get("venue_name") or lm.get("title") or lm.get("name"))
+        ]
+
+        # Culturally neutral day templates used ONLY if live POIs are exhausted or offline
         day_structures = [
             {
-                "theme": f"Historic Core & Architectural Icons of {dest_clean}",
-                "summary": f"Discover the architectural heritage and founding monuments that define the spirit of {dest_clean}.",
-                "morning": (f"Centuries-Old Historic Cathedral & Fortress of {dest_clean}", "Historic Fortress & Cathedral", "Historic Citadel Quarter", "Culture & History", 0.002, 0.003),
-                "afternoon": (f"Heritage Guild Quarter & Cobblestone Arcade Walk in {dest_clean}", "Old Guild Square", "Old Town Alleys", "Heritage Walk", -0.003, 0.004),
-                "evening": (f"Twilight Riverside Promenade & Regional Dining in {dest_clean}", "Riverside Promenade", "Harbor & Riverfront", "Dining & Leisure", 0.004, -0.003)
+                "theme": f"Civic Core & Heritage Walk in {short_city}",
+                "summary": f"Explore the historic town core, community heritage areas, and central promenade of {short_city}.",
+                "morning": (f"Central Heritage & Town Walk in {short_city}", f"{short_city} Town Center", "Central Quarter", "Culture & History", 0.002, 0.003),
+                "afternoon": (f"Craft & Local Commerce Quarter in {short_city}", f"{short_city} Craft Quarter", "Old Market Quarter", "Local Heritage", -0.003, 0.004),
+                "evening": (f"Twilight Civic Promenade & Local Dining in {short_city}", f"{short_city} Central Promenade", "Central Promenade", "Dining & Leisure", 0.004, -0.003)
             },
             {
-                "theme": f"National Museums & Royal Palace Grounds in {dest_clean}",
-                "summary": f"Immerse in curated fine arts, archaeological antiquities, and formal palace courtyards in {dest_clean}.",
-                "morning": (f"National Museum of Fine Arts & Archaeology in {dest_clean}", "National Museum of Art", "Museum District", "Art & Antiquities", -0.004, -0.002),
-                "afternoon": (f"Royal Botanical Arboretum & Sculpture Gardens in {dest_clean}", "Royal Botanical Gardens", "Park District", "Nature & Gardens", 0.005, 0.002),
-                "evening": (f"Atmospheric Lantern Walk & Historic Tavern Experience in {dest_clean}", "Old Quarter Plaza", "Cultural Quarter", "Nightlife & Dining", -0.002, 0.005)
+                "theme": f"Museums, Libraries & Green Gardens in {short_city}",
+                "summary": f"Discover regional history, community arts, and shaded green spaces in {short_city}.",
+                "morning": (f"Regional Heritage & History Showcase in {short_city}", f"{short_city} Heritage Museum", "Civic Quarter", "History & Culture", -0.004, -0.002),
+                "afternoon": (f"Botanical Arboretum & Park Gardens in {short_city}", f"{short_city} Central Park", "Park District", "Nature & Gardens", 0.005, 0.002),
+                "evening": (f"Evening Tea House & Neighborhood Walk in {short_city}", f"{short_city} Evening Plaza", "Cultural Quarter", "Evening & Dining", -0.002, 0.005)
             },
             {
-                "theme": f"Grand Central Bazaars & Traditional Artisan Alleys",
-                "summary": f"Experience the sensory sights, fragrances, and handcrafted souvenirs of {dest_clean}'s most celebrated markets.",
-                "morning": (f"Historic Central Covered Bazaar & Spice Lane in {dest_clean}", "Central Municipal Market", "Market Quarter", "Culinary & Culture", 0.003, -0.004),
-                "afternoon": (f"Bohemian Arts Quarter & Artisan Pottery Workshops", "Artisan Quarter Studio", "Bohemian Arts Quarter", "Crafts & Design", -0.005, 0.003),
-                "evening": (f"Sunset Waterfront Pier & Fresh Regional Supper in {dest_clean}", "Sunset Pier & Harbor", "Marina District", "Scenic Waterways", 0.006, -0.002)
+                "theme": f"Local Markets & Artisan Workshops of {short_city}",
+                "summary": f"Experience local spices, fresh produce markets, and traditional handicrafts around {short_city}.",
+                "morning": (f"Morning Produce Market & Bazaar in {short_city}", f"{short_city} Main Market", "Market Quarter", "Local Food & Markets", 0.003, -0.004),
+                "afternoon": (f"Artisan Weaving & Craft Studios in {short_city}", f"{short_city} Craft Cooperative", "Artisan Lane", "Crafts & Design", -0.005, 0.003),
+                "evening": (f"Evening Street Food & Eateries of {short_city}", f"{short_city} Food Street", "Dining District", "Evening Leisure", 0.006, -0.002)
             },
             {
-                "theme": f"Panoramic Skyline Heights & Scenic Viewpoints",
-                "summary": f"Ascend to the highest vistas overlooking the entire urban panorama, hills, and waterways of {dest_clean}.",
-                "morning": (f"Panoramic Hilltop Bastion & Ancient Ramparts of {dest_clean}", "Highland Hilltop Bastion", "Highland Quarter", "Scenic Panoramic Views", -0.006, 0.005),
-                "afternoon": (f"Vintage Heritage Tram Ride & Architectural Boulevards", "Grand Heritage Boulevard", "Central Commercial Axis", "City Exploration", 0.001, 0.006),
-                "evening": (f"Skyline Rooftop Vista & Signature Regional Dinner", "Skyline Terrace Overlook", "Upper Town", "Dining & Views", -0.003, -0.005)
+                "theme": f"Scenic Overlooks & Green Trails of {short_city}",
+                "summary": f"Take in panoramic views, lakeside walkways, and tranquil neighborhoods of {short_city}.",
+                "morning": (f"Scenic Overlook & Morning Vista in {short_city}", f"{short_city} Scenic Viewpoint", "Highland Area", "Scenic Views", -0.006, 0.005),
+                "afternoon": (f"Tree-Lined Avenue & Civic Square of {short_city}", f"{short_city} Main Square", "Central Axis", "City Exploration", 0.001, 0.006),
+                "evening": (f"Riverside or Garden Terrace Walk in {short_city}", f"{short_city} Garden Terrace", "Greenbelt District", "Dining & Views", -0.003, -0.005)
             },
             {
-                "theme": f"Hidden Gems, Vintage Specialty Lanes & Grand Farewell",
-                "summary": f"Uncover tranquil hidden cloisters, independent craft roasters, and celebrate your journey with a farewell dinner.",
-                "morning": (f"Tranquil Monastic Cloister & Herb Garden in {dest_clean}", "Historic Sanctuary Cloisters", "Ancient Abbey District", "Peaceful Heritage", 0.004, 0.001),
-                "afternoon": (f"Local Confectionery Tasting & Handcrafted Souvenir Promenade", "Old Town Pastry & Craft Promenade", "Heritage Arcade", "Gastronomy & Gifts", -0.002, -0.004),
-                "evening": (f"Grand Farewell Dinner & Illuminated Monument Night Tour in {dest_clean}", "Grand Historic Square", "Illuminated Civic Center", "Farewell Dinner", 0.002, 0.002)
+                "theme": f"Tranquil Corners & Farewell Meal in {short_city}",
+                "summary": f"Revisit peaceful public gardens, browse specialty shops, and celebrate your stay in {short_city}.",
+                "morning": (f"Shaded Parkland & Morning Trail in {short_city}", f"{short_city} Parkland Trail", "Parkside District", "Nature & Outdoors", 0.004, 0.001),
+                "afternoon": (f"Local Sweets & Tea Tasting Promenade in {short_city}", f"{short_city} Tea & Sweets Lane", "Bazaar Quarter", "Gastronomy & Gifts", -0.002, -0.004),
+                "evening": (f"Farewell Supper & Civic Square Walk in {short_city}", f"{short_city} Grand Civic Square", "Civic Center", "Farewell Dinner", 0.002, 0.002)
             }
         ]
 
         generated_days = []
+        has_valid_base = is_valid_coord_pair(base_lat, base_lng)
+        slot_configs = [
+            ("Morning", "morning", "2.5 hours", 1200, 15, "Start early in the morning for quieter paths and pleasant daylight."),
+            ("Afternoon", "afternoon", "3 hours", 1500, 20, "Pause at a nearby local eatery or tea stall between afternoon visits."),
+            ("Evening", "evening", "2.5 hours", 2500, 35, "Confirm evening opening hours locally before heading out.")
+        ]
+
         for i in range(1, days_count + 1):
             day_struct = day_structures[(i - 1) % len(day_structures)]
-            m_title, m_venue, m_area, m_cat, m_lat_off, m_lng_off = day_struct["morning"]
-            a_title, a_venue, a_area, a_cat, a_lat_off, a_lng_off = day_struct["afternoon"]
-            e_title, e_venue, e_area, e_cat, e_lat_off, e_lng_off = day_struct["evening"]
+            acts: List[ActivityItem] = []
+            wiki_titles_today: List[str] = []
 
-            acts = [
-                ActivityItem(
-                    time_slot="Morning",
-                    title=m_title,
-                    venue_name=m_venue,
-                    neighborhood=m_area,
-                    location=f"{m_area}, {dest_clean}",
-                    search_query=f"{m_venue}, {dest_clean}",
-                    duration="2.5 hours",
-                    estimated_cost=format_currency_amount(1200 if currency == "INR" else 15, currency),
-                    description=f"Explore the historical highlights and cultural heritage of {m_venue}.",
-                    tips="Visit early in the morning to beat tour groups and enjoy pleasant morning light.",
-                    category=m_cat,
-                    lat=round(base_lat + m_lat_off, 5),
-                    lng=round(base_lng + m_lng_off, 5)
-                ),
-                ActivityItem(
-                    time_slot="Afternoon",
-                    title=a_title,
-                    venue_name=a_venue,
-                    neighborhood=a_area,
-                    location=f"{a_area}, {dest_clean}",
-                    search_query=f"{a_venue}, {dest_clean}",
-                    duration="3 hours",
-                    estimated_cost=format_currency_amount(1500 if currency == "INR" else 20, currency),
-                    description=f"Wander pedestrianized streets and discover local craftsmanship at {a_venue}.",
-                    tips="Stop at a traditional local cafe for fresh beverages and regional specialties.",
-                    category=a_cat,
-                    lat=round(base_lat + a_lat_off, 5),
-                    lng=round(base_lng + a_lng_off, 5)
-                ),
-                ActivityItem(
-                    time_slot="Evening",
-                    title=e_title,
-                    venue_name=e_venue,
-                    neighborhood=e_area,
-                    location=f"{e_area}, {dest_clean}",
-                    search_query=f"{e_venue}, {dest_clean}",
-                    duration="2.5 hours",
-                    estimated_cost=format_currency_amount(2500 if currency == "INR" else 35, currency),
-                    description=f"Unwind with scenic evening twilight followed by an authentic dinner at {e_venue}.",
-                    tips="Reserve tables in advance during high season for scenic seating.",
-                    category=e_cat,
-                    lat=round(base_lat + e_lat_off, 5),
-                    lng=round(base_lng + e_lng_off, 5)
-                )
-            ]
+            for slot_label, struct_key, def_dur, inr_cost, usd_cost, def_tip in slot_configs:
+                if poi_queue:
+                    lm = poi_queue.pop(0)
+                    p_title = str(lm.get("title") or lm.get("name") or "").strip()
+                    p_venue = str(lm.get("venue_name") or p_title).strip()
+                    p_area = str(lm.get("neighborhood") or lm.get("area") or short_city).strip()
+                    p_loc = str(lm.get("location") or f"{p_area}, {short_city}").strip()
+                    p_query = str(lm.get("search_query") or f"{p_venue}, {short_city}").strip()
+                    p_cat = str(lm.get("category") or "Local Landmark").strip()
+                    p_desc = str(lm.get("description") or f"Explore {p_venue} in {short_city}.").strip()
+                    p_tip = str(lm.get("tips") or def_tip).strip()
+                    p_lat, p_lng = sanitize_coords(lm.get("lat"), lm.get("lng"), base_lat, base_lng)
+                    if dest_data.get("is_cataloged"):
+                        wiki_titles_today.append(p_venue)
+                    acts.append(ActivityItem(
+                        time_slot=slot_label,
+                        title=p_title,
+                        venue_name=p_venue,
+                        neighborhood=p_area,
+                        location=p_loc,
+                        search_query=p_query,
+                        duration=str(lm.get("duration") or def_dur),
+                        estimated_cost=format_currency_amount(inr_cost if currency == "INR" else usd_cost, currency),
+                        description=p_desc,
+                        tips=p_tip,
+                        category=p_cat,
+                        lat=p_lat,
+                        lng=p_lng
+                    ))
+                else:
+                    t_title, t_venue, t_area, t_cat, t_lat_off, t_lng_off = day_struct[struct_key]
+                    acts.append(ActivityItem(
+                        time_slot=slot_label,
+                        title=t_title,
+                        venue_name=t_venue,
+                        neighborhood=t_area,
+                        location=f"{t_area}, {short_city}",
+                        search_query=f"{t_venue}, {short_city}",
+                        duration=def_dur,
+                        estimated_cost=format_currency_amount(inr_cost if currency == "INR" else usd_cost, currency),
+                        description=f"Local exploration centered around {t_area} in {short_city}.",
+                        tips=def_tip,
+                        category=t_cat,
+                        lat=round(float(base_lat) + t_lat_off, 5) if has_valid_base else None,
+                        lng=round(float(base_lng) + t_lng_off, 5) if has_valid_base else None
+                    ))
+
+            if wiki_titles_today:
+                day_theme = f"{short_city}: {wiki_titles_today[0]} & Local Highlights"
+                day_summary = f"Explore {', '.join(wiki_titles_today)} in {short_city} along a clustered local route."
+            else:
+                day_theme = day_struct["theme"]
+                day_summary = day_struct["summary"]
 
             generated_days.append(DayItinerary(
                 day_number=i,
                 date_label=f"Day {i}",
-                theme=day_struct["theme"],
-                summary=day_struct["summary"],
+                theme=day_theme,
+                summary=day_summary,
                 activities=acts,
                 daily_estimated_cost=daily_cost_str
             ))
 
-        return enforce_zero_repetition(generated_days, request.destination, currency, base_lat, base_lng)
+        return enforce_zero_repetition(generated_days, request.destination, currency, base_lat, base_lng, available_catalog=poi_queue)

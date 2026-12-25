@@ -10,7 +10,8 @@ Provides factual ground-truth data for global destinations:
 - Bilateral diplomatic mission resolution (Embassy in capital vs Consulate General in commercial hubs)
 """
 
-from typing import Dict, Any, List, Optional, Tuple
+import re
+from typing import Dict, Any, Optional
 
 # Official electrical standards by country/region
 ELECTRICAL_STANDARDS: Dict[str, Dict[str, str]] = {
@@ -1202,29 +1203,247 @@ AUTHENTIC_DESTINATIONS: Dict[str, Dict[str, Any]] = {
     }
 }
 
-def resolve_electrical_standards(destination: str) -> Dict[str, str]:
+def _word_match(keyword: str, text: str) -> bool:
+    if not keyword or not text:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(keyword.lower())}(?!\w)", text.lower()))
+
+
+def _normalize_country_name(country: Optional[str], text: Optional[str] = None) -> str:
+    combined = f"{country or ''} {text or ''}".strip().lower()
+    india_markers = [
+        "india", "bangalore", "bengaluru", "mysuru", "mysore", "ramanagara", "deoband",
+        "channapatna", "delhi", "new delhi", "mumbai", "bombay", "chennai", "madras",
+        "hyderabad", "kolkata", "calcutta", "pune", "kochi", "cochin", "jaipur", "udaipur",
+        "jodhpur", "jaisalmer", "varanasi", "ayodhya", "rishikesh", "haridwar", "dehradun",
+        "mussoorie", "nainital", "agra", "lucknow", "kanpur", "prayagraj", "shimla", "manali",
+        "dharamshala", "spiti", "ladakh", "leh", "srinagar", "gulmarg", "jammu", "kashmir",
+        "amritsar", "chandigarh", "goa", "panaji", "pondicherry", "puducherry", "ooty",
+        "udhagamandalam", "coorg", "kodagu", "madikeri", "wayanad", "munnar", "kodaikanal",
+        "hampi", "gokarna", "udupi", "mangaluru", "chikkamagaluru", "alappuzha", "alleppey",
+        "thiruvananthapuram", "varkala", "kovalam", "madurai", "rameswaram", "kanniyakumari",
+        "tirupati", "visakhapatnam", "vizag", "sikkim", "gangtok", "darjeeling", "assam",
+        "guwahati", "meghalaya", "shillong", "mawlynnong", "tawang", "andaman", "port blair",
+        "lakshadweep", "ahmedabad", "surat", "vadodara", "bhuj", "bhopal", "indore", "ujjain",
+        "khajuraho", "shirdi", "lonavala", "mahabaleshwar", "nashik", "aurangabad", "puri",
+        "bhubaneswar", "konark", "patna", "bodh gaya", "ranchi", "karnataka", "maharashtra",
+        "kerala", "tamil nadu", "uttar pradesh", "rajasthan", "gujarat", "himachal pradesh",
+        "uttarakhand", "west bengal", "madhya pradesh", "andhra pradesh", "telangana",
+        "odisha", "bihar", "jharkhand", "chhattisgarh", "punjab", "haryana", "arunachal pradesh",
+        "manipur", "mizoram", "nagaland", "tripura", "srinagar"
+    ]
+    if any(_word_match(k, combined) for k in india_markers):
+        return "india"
+    if any(_word_match(k, combined) for k in ["turkey", "türkiye", "istanbul", "ankara", "antalya"]):
+        return "turkey"
+    if any(_word_match(k, combined) for k in ["japan", "tokyo", "kyoto", "osaka", "fukuoka", "sapporo"]):
+        return "japan"
+    if any(_word_match(k, combined) for k in ["france", "paris", "lyon", "nice", "marseille"]):
+        return "france"
+    if any(_word_match(k, combined) for k in ["united kingdom", "uk", "england", "scotland", "london", "manchester", "edinburgh"]):
+        return "united kingdom"
+    if any(_word_match(k, combined) for k in ["united states", "usa", "us", "new york", "california", "los angeles", "chicago", "texas"]):
+        return "united states"
+    if any(_word_match(k, combined) for k in ["italy", "rome", "milan", "venice", "florence", "amalfi"]):
+        return "italy"
+    if any(_word_match(k, combined) for k in ["spain", "barcelona", "madrid", "seville"]):
+        return "spain"
+    if any(_word_match(k, combined) for k in ["germany", "berlin", "munich", "frankfurt", "hamburg"]):
+        return "germany"
+    if any(_word_match(k, combined) for k in ["netherlands", "amsterdam", "rotterdam"]):
+        return "netherlands"
+    if any(_word_match(k, combined) for k in ["belgium", "brussels", "ghent", "bruges", "antwerp"]):
+        return "belgium"
+    if any(_word_match(k, combined) for k in ["switzerland", "zurich", "geneva", "bern"]):
+        return "switzerland"
+    if any(_word_match(k, combined) for k in ["austria", "vienna", "salzburg"]):
+        return "austria"
+    if any(_word_match(k, combined) for k in ["portugal", "lisbon", "porto"]):
+        return "portugal"
+    if any(_word_match(k, combined) for k in ["greece", "athens", "santorini"]):
+        return "greece"
+    if any(_word_match(k, combined) for k in ["uae", "united arab emirates", "dubai", "abu dhabi"]):
+        return "uae"
+    if any(_word_match(k, combined) for k in ["indonesia", "bali", "jakarta", "ubud"]):
+        return "indonesia"
+    if any(_word_match(k, combined) for k in ["singapore"]):
+        return "singapore"
+    if any(_word_match(k, combined) for k in ["thailand", "bangkok", "phuket", "chiang mai"]):
+        return "thailand"
+    if any(_word_match(k, combined) for k in ["australia", "sydney", "melbourne"]):
+        return "australia"
+    if any(_word_match(k, combined) for k in ["canada", "toronto", "vancouver", "montreal"]):
+        return "canada"
+    if any(_word_match(k, combined) for k in ["south korea", "korea", "seoul", "busan"]):
+        return "south korea"
+    return (country or "").strip().lower()
+
+
+def resolve_electrical_standards(destination: str, country_hint: Optional[str] = None) -> Dict[str, str]:
     """Resolves official plug type and voltage for destination without any hardcoded country bias."""
-    dest_lower = destination.lower()
-    for country, specs in ELECTRICAL_STANDARDS.items():
-        if country in dest_lower:
+    search_str = f"{destination or ''} {country_hint or ''}".lower()
+    extra_standards = {
+        "belgium": ELECTRICAL_STANDARDS["france"],
+        "switzerland": {
+            "plugs": "Type C & J (Three round pins in triangle)",
+            "voltage": "230 V",
+            "frequency": "50 Hz",
+            "description": "Type C two-pin Europlugs fit; grounded appliances require Type J."
+        },
+        "austria": ELECTRICAL_STANDARDS["germany"],
+        "portugal": ELECTRICAL_STANDARDS["germany"],
+        "greece": ELECTRICAL_STANDARDS["germany"],
+        "canada": ELECTRICAL_STANDARDS["usa"],
+        "south korea": ELECTRICAL_STANDARDS["germany"],
+    }
+    combined_map = {**ELECTRICAL_STANDARDS, **extra_standards}
+    for country, specs in combined_map.items():
+        if _word_match(country, search_str):
             return specs
-    # Default international European standard if country unknown
+    norm = _normalize_country_name(country_hint, destination)
+    if norm in combined_map:
+        return combined_map[norm]
     return {
-        "plugs": "Type C & F (Europlug & Schuko) or standard international adapter",
+        "plugs": "Type C & F (Europlug & Schuko) or universal travel adapter",
         "voltage": "220-240 V",
         "frequency": "50 Hz",
         "description": "Standard international travel plug adapter recommended."
     }
 
-def resolve_transit_and_currency(destination: str) -> Dict[str, str]:
+
+def resolve_transit_and_currency(destination: str, country_hint: Optional[str] = None) -> Dict[str, str]:
     """Resolves local currency and authentic transit card for the destination."""
-    dest_lower = destination.lower()
+    dest_lower = f"{destination or ''} {country_hint or ''}".lower()
     for key, info in LOCAL_TRANSIT_AND_CURRENCY.items():
-        if key in dest_lower:
+        if _word_match(key, dest_lower):
             return info
-    # Sensible default
+
+    norm_country = _normalize_country_name(country_hint, destination)
+    country_fallbacks: Dict[str, Dict[str, str]] = {
+        "india": {
+            "country": "India",
+            "currency_name": "Indian Rupee",
+            "currency_code": "INR",
+            "currency_symbol": "₹",
+            "transit_card": "UPI / NCMC Smart Transit Card / Metro Token",
+            "transit_details": "Digital UPI payments, NCMC contactless metro cards, and app-based ride-hailing (Uber/Ola/Namma Yatri) operate widely across Indian cities alongside regional buses and rail."
+        },
+        "france": LOCAL_TRANSIT_AND_CURRENCY["paris"],
+        "italy": LOCAL_TRANSIT_AND_CURRENCY["rome"],
+        "united kingdom": LOCAL_TRANSIT_AND_CURRENCY["london"],
+        "united states": LOCAL_TRANSIT_AND_CURRENCY["new york"],
+        "uae": LOCAL_TRANSIT_AND_CURRENCY["dubai"],
+        "indonesia": LOCAL_TRANSIT_AND_CURRENCY["bali"],
+        "germany": {
+            "country": "Germany",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "DB Navigator / Local VBB-MVV Transit Pass",
+            "transit_details": "Integrated S-Bahn, U-Bahn, tram, and regional bus day tickets available via DB Navigator app or station ticket kiosks."
+        },
+        "belgium": {
+            "country": "Belgium",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "SNCB/NMBS Rail & De Lijn / STIB Contactless",
+            "transit_details": "Tap contactless bank cards on urban trams/buses (De Lijn/STIB) and purchase point-to-point rail tickets via the SNCB app."
+        },
+        "spain": {
+            "country": "Spain",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "Contactless Metro/Bus Card (T-Mobilitat / Multi)",
+            "transit_details": "Reloadable smart transit cards and contactless bank cards operate across urban metros, tramways, and municipal buses."
+        },
+        "netherlands": {
+            "country": "Netherlands",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "OVpay (Contactless Bank Card) / OV-chipkaart",
+            "transit_details": "Tap in and tap out directly with any contactless bank card or Apple/Google Pay across NS trains, trams, metro, and buses."
+        },
+        "portugal": {
+            "country": "Portugal",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "Navegante / Andante Reloadable Card",
+            "transit_details": "Reloadable urban transit cards and contactless bank payments cover metro, trams, and regional rail."
+        },
+        "greece": {
+            "country": "Greece",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "Ath.ena Card / Regional Bus Pass",
+            "transit_details": "Contactless transit tickets and intercity KTEL coaches serve urban centers and islands."
+        },
+        "austria": {
+            "country": "Austria",
+            "currency_name": "Euro",
+            "currency_code": "EUR",
+            "currency_symbol": "€",
+            "transit_card": "ÖBB / Wiener Linien Transit Pass",
+            "transit_details": "24/48/72-hour city passes cover U-Bahn, trams, and buses seamlessly."
+        },
+        "switzerland": {
+            "country": "Switzerland",
+            "currency_name": "Swiss Franc",
+            "currency_code": "CHF",
+            "currency_symbol": "CHF",
+            "transit_card": "SBB Mobile / Swiss Travel Pass",
+            "transit_details": "Integrated national rail, lakeside boats, and city trams operate on synchronized schedules via the SBB Mobile app."
+        },
+        "south korea": {
+            "country": "South Korea",
+            "currency_name": "South Korean Won",
+            "currency_code": "KRW",
+            "currency_symbol": "₩",
+            "transit_card": "T-money / Climate Card",
+            "transit_details": "Reloadable T-money smart cards sold at convenience stores work across all subways, buses, and most taxis nationwide."
+        },
+        "thailand": {
+            "country": "Thailand",
+            "currency_name": "Thai Baht",
+            "currency_code": "THB",
+            "currency_symbol": "฿",
+            "transit_card": "Rabbit Card / Contactless MRT",
+            "transit_details": "Use contactless Visa/Mastercard on Bangkok MRT or Rabbit Card on BTS Skytrain alongside Grab ride-hailing."
+        },
+        "singapore": {
+            "country": "Singapore",
+            "currency_name": "Singapore Dollar",
+            "currency_code": "SGD",
+            "currency_symbol": "S$",
+            "transit_card": "SimplyGo (Contactless Bank Card / EZ-Link)",
+            "transit_details": "Tap any contactless Visa/Mastercard or mobile wallet directly at MRT gates and public bus readers."
+        },
+        "australia": {
+            "country": "Australia",
+            "currency_name": "Australian Dollar",
+            "currency_code": "AUD",
+            "currency_symbol": "A$",
+            "transit_card": "Contactless Pay / Opal / myki Card",
+            "transit_details": "Contactless credit/debit cards or regional smartcards cover urban rail, light rail, ferries, and buses."
+        },
+        "canada": {
+            "country": "Canada",
+            "currency_name": "Canadian Dollar",
+            "currency_code": "CAD",
+            "currency_symbol": "C$",
+            "transit_card": "PRESTO / Compass / Contactless Transit Pay",
+            "transit_details": "Tap contactless payment cards or regional transit smartcards on metro, streetcars, and buses."
+        },
+    }
+    if norm_country in country_fallbacks:
+        return country_fallbacks[norm_country]
+
     return {
-        "country": destination.split(",")[-1].strip() if "," in destination else destination,
+        "country": country_hint or (destination.split(",")[-1].strip() if "," in destination else destination),
         "currency_name": "Local Currency",
         "currency_code": "USD",
         "currency_symbol": "$",
@@ -1232,21 +1451,37 @@ def resolve_transit_and_currency(destination: str) -> Dict[str, str]:
         "transit_details": "Use local contactless debit/credit cards or purchase reloadable transit cards at central metro/rail stations."
     }
 
-def resolve_bilateral_visa(origin: str, destination: str) -> str:
+
+def resolve_bilateral_visa(
+    origin: str,
+    destination: str,
+    origin_country: Optional[str] = None,
+    destination_country: Optional[str] = None
+) -> str:
     """
     Evaluates real bilateral visa and immigration requirements between origin and destination.
-    Accurately handles Indian passports entering Turkey, Japan, Schengen, UK, UAE, etc.
+    Accurately handles domestic travel as well as Indian, US, UK, and EU passports abroad.
     """
     orig_lower = (origin or "").lower()
     dest_lower = (destination or "").lower()
 
-    is_indian_origin = any(w in orig_lower for w in ["india", "bangalore", "bengaluru", "delhi", "mumbai", "chennai", "hyderabad", "kolkata", "pune", "kochi"])
-    is_us_origin = any(w in orig_lower for w in ["usa", "united states", "new york", "california", "texas", "chicago", "los angeles"])
-    is_uk_origin = any(w in orig_lower for w in ["uk", "united kingdom", "london", "manchester", "birmingham"])
-    is_eu_origin = any(w in orig_lower for w in ["france", "germany", "italy", "spain", "netherlands", "paris", "berlin", "rome"])
+    norm_orig = _normalize_country_name(origin_country, origin)
+    norm_dest = _normalize_country_name(destination_country, destination)
+    if norm_orig and norm_dest and norm_orig == norm_dest:
+        country_label = (destination_country or norm_dest.title())
+        return (
+            f"Domestic Trip within {country_label}: No passport or international visa is required. "
+            "Carry a valid government-issued photo ID (such as National ID / Aadhaar / Driving License / Passport) "
+            "for hotel check-in, intercity rail, or domestic flights."
+        )
+
+    is_indian_origin = norm_orig == "india" or any(_word_match(w, orig_lower) for w in ["india", "bangalore", "bengaluru", "delhi", "mumbai", "chennai", "hyderabad", "kolkata", "pune", "kochi"])
+    is_us_origin = norm_orig == "united states" or any(_word_match(w, orig_lower) for w in ["usa", "united states", "new york", "california", "texas", "chicago", "los angeles"])
+    is_uk_origin = norm_orig == "united kingdom" or any(_word_match(w, orig_lower) for w in ["uk", "united kingdom", "london", "manchester", "birmingham"])
+    is_eu_origin = norm_orig in {"france", "germany", "italy", "spain", "netherlands", "belgium", "austria", "portugal", "greece"} or any(_word_match(w, orig_lower) for w in ["france", "germany", "italy", "spain", "netherlands", "paris", "berlin", "rome"])
 
     # 1. Destination: Turkey
-    if "turkey" in dest_lower or "istanbul" in dest_lower or "ankara" in dest_lower or "antalya" in dest_lower:
+    if norm_dest == "turkey" or any(_word_match(w, dest_lower) for w in ["turkey", "istanbul", "ankara", "antalya"]):
         if is_indian_origin:
             return (
                 "Bilateral Visa Notice for Indian Passport Holders entering Turkey: "
@@ -1268,7 +1503,7 @@ def resolve_bilateral_visa(origin: str, destination: str) -> str:
             )
 
     # 2. Destination: Japan
-    if "japan" in dest_lower or "tokyo" in dest_lower or "kyoto" in dest_lower or "osaka" in dest_lower:
+    if norm_dest == "japan" or any(_word_match(w, dest_lower) for w in ["japan", "tokyo", "kyoto", "osaka", "fukuoka"]):
         if is_indian_origin:
             return (
                 "Bilateral Visa Notice for Indian Passport Holders entering Japan: "
@@ -1283,8 +1518,9 @@ def resolve_bilateral_visa(origin: str, destination: str) -> str:
                 "Complete the digital Visit Japan Web customs and immigration declaration QR code prior to departure."
             )
 
-    # 3. Destination: Schengen / European Union (France, Italy, Spain, etc.)
-    if any(c in dest_lower for c in ["france", "paris", "italy", "rome", "spain", "barcelona", "germany", "netherlands", "amsterdam", "greece", "santorini"]):
+    # 3. Destination: Schengen / European Union
+    schengen_countries = {"france", "italy", "spain", "germany", "netherlands", "belgium", "austria", "portugal", "greece", "switzerland"}
+    if norm_dest in schengen_countries or any(_word_match(c, dest_lower) for c in ["france", "paris", "italy", "rome", "spain", "barcelona", "germany", "netherlands", "amsterdam", "greece", "santorini", "belgium", "ghent", "portugal", "lisbon", "vienna", "prague"]):
         if is_indian_origin:
             return (
                 "Bilateral Visa Notice for Indian Passport Holders entering Schengen Area: "
@@ -1298,7 +1534,7 @@ def resolve_bilateral_visa(origin: str, destination: str) -> str:
             )
 
     # 4. Destination: United Kingdom
-    if "united kingdom" in dest_lower or "london" in dest_lower or "uk" in dest_lower or "scotland" in dest_lower:
+    if norm_dest == "united kingdom" or any(_word_match(w, dest_lower) for w in ["united kingdom", "london", "uk", "scotland"]):
         if is_indian_origin:
             return (
                 "Indian passport holders require a pre-approved UK Standard Visitor Visa applied online via UK Visas and Immigration (UKVI) and biometric appointment at VFS Global. "
@@ -1311,7 +1547,7 @@ def resolve_bilateral_visa(origin: str, destination: str) -> str:
             )
 
     # 5. Destination: UAE / Dubai
-    if "uae" in dest_lower or "dubai" in dest_lower or "abu dhabi" in dest_lower:
+    if norm_dest == "uae" or any(_word_match(w, dest_lower) for w in ["uae", "dubai", "abu dhabi"]):
         if is_indian_origin:
             return (
                 "Indian passport holders can obtain an advance tourist visa (30 or 60 days) arranged through airlines or travel agencies. "
@@ -1319,31 +1555,45 @@ def resolve_bilateral_visa(origin: str, destination: str) -> str:
             )
 
     # 6. Destination: Indonesia / Bali
-    if "indonesia" in dest_lower or "bali" in dest_lower:
+    if norm_dest == "indonesia" or any(_word_match(w, dest_lower) for w in ["indonesia", "bali", "ubud"]):
         if is_indian_origin:
             return (
                 "Indian passport holders are eligible for an Indonesian Visa on Arrival (VoA) or electronic Visa on Arrival (e-VoA) for a 30-day tourism stay, "
                 "payable upon arrival (approx. IDR 500,000 / ~₹2,700) or online prior to departure via molina.imigrasi.go.id. Passport must have 6 months validity."
             )
 
-    # Generic Fallback
     return (
         f"Travelers departing from {origin} to {destination} should verify entry requirements with the destination's immigration authority. "
         "Ensure your passport holds at least 6 months validity from departure date and verify whether an advance visa, electronic travel authorization (eTA/eVisa), or visa-free entry applies."
     )
 
-def resolve_diplomatic_mission(origin: str, destination: str) -> str:
+
+def resolve_diplomatic_mission(
+    origin: str,
+    destination: str,
+    origin_country: Optional[str] = None,
+    destination_country: Optional[str] = None
+) -> str:
     """
-    Distinguishes whether destination is a national capital (Embassy/High Commission)
-    or a commercial/cultural hub (Consulate General), ensuring accurate diplomatic info.
+    Distinguishes domestic travel vs capital Embassy vs commercial hub Consulate General.
     """
     dest_lower = (destination or "").lower()
     orig_lower = (origin or "").lower()
-    is_india = any(w in orig_lower for w in ["india", "bangalore", "delhi", "mumbai", "chennai", "hyderabad", "kolkata", "bengaluru"])
+
+    norm_orig = _normalize_country_name(origin_country, origin)
+    norm_dest = _normalize_country_name(destination_country, destination)
+    if norm_orig and norm_dest and norm_orig == norm_dest:
+        country_label = destination_country or norm_dest.title()
+        return (
+            f"Domestic Travel Assistance ({country_label}):\n"
+            "No foreign embassy or consular mission is required for domestic travel.\n"
+            "Contact local state tourism offices, hotel concierge, or national civic helplines if assistance is needed."
+        )
+
+    is_india = norm_orig == "india" or any(_word_match(w, orig_lower) for w in ["india", "bangalore", "delhi", "mumbai", "chennai", "hyderabad", "kolkata", "bengaluru"])
 
     if is_india:
-        # Turkey: Istanbul (Commercial Hub) vs Ankara (Capital)
-        if "istanbul" in dest_lower:
+        if _word_match("istanbul", dest_lower):
             return (
                 "Consulate General of India, Istanbul (Commercial Hub):\n"
                 "Address: Cumhuriyet Caddesi, No: 42, Dörtler Apt, 5th Floor, Harbiye, Şişli, 34367 Istanbul, Turkey.\n"
@@ -1351,39 +1601,35 @@ def resolve_diplomatic_mission(origin: str, destination: str) -> str:
                 "Email: cgi.istanbul@mea.gov.in | Website: cgiistanbul.gov.in\n"
                 "(Note: The Embassy of India to Turkey is located in the capital, Ankara: Cinnah Caddesi No. 77, Çankaya, Ankara)."
             )
-        elif "ankara" in dest_lower:
+        elif _word_match("ankara", dest_lower):
             return (
                 "Embassy of India, Ankara (Capital Mission):\n"
                 "Address: Cinnah Caddesi No. 77, Çankaya, 06680 Ankara, Turkey.\n"
                 "Tel: +90 312 438 2195 | Consular Helpline: +90 312 440 8259\n"
                 "Email: hoc.ankara@mea.gov.in | Website: indembassyankara.gov.in"
             )
-        # Japan: Tokyo (Capital)
-        elif "tokyo" in dest_lower or "japan" in dest_lower:
+        elif norm_dest == "japan" or any(_word_match(w, dest_lower) for w in ["tokyo", "japan"]):
             return (
                 "Embassy of India, Tokyo (Capital Mission):\n"
                 "Address: 2-2-11 Kudan-Minami, Chiyoda-ku, Tokyo 102-0074, Japan.\n"
                 "General Tel: +81-3-3262-2101 | 24/7 Consular Emergency: +81-80-3214-4701\n"
                 "Email: cons.tokyo@mea.gov.in | Website: indembassy-tokyo.gov.in"
             )
-        # France: Paris (Capital)
-        elif "paris" in dest_lower or "france" in dest_lower:
+        elif norm_dest == "france" or any(_word_match(w, dest_lower) for w in ["paris", "france"]):
             return (
                 "Embassy of India, Paris (Capital Mission):\n"
                 "Address: 13-15 Rue Cimarosa, 75116 Paris, France.\n"
                 "Tel: +33 1 40 50 70 70 | Consular Emergency: +33 1 40 50 71 71\n"
                 "Email: cons.paris@mea.gov.in | Website: eoiparis.gov.in"
             )
-        # UK: London (Capital)
-        elif "london" in dest_lower or "uk" in dest_lower or "united kingdom" in dest_lower:
+        elif norm_dest == "united kingdom" or any(_word_match(w, dest_lower) for w in ["london", "uk", "united kingdom"]):
             return (
                 "High Commission of India, London (Capital Mission):\n"
                 "Address: India House, Aldwych, London WC2B 4NA, United Kingdom.\n"
                 "Tel: +44 20 7836 9147 | Emergency Consular Helpline: +44 776 876 1363\n"
                 "Email: info.london@hcilondon.in | Website: hcilondon.gov.in"
             )
-        # USA: New York (Commercial Hub) vs Washington DC (Capital)
-        elif "new york" in dest_lower or "nyc" in dest_lower:
+        elif any(_word_match(w, dest_lower) for w in ["new york", "nyc"]):
             return (
                 "Consulate General of India, New York (Commercial Hub):\n"
                 "Address: 3 East 64th Street (between 5th and Madison Ave), New York, NY 10065, USA.\n"
@@ -1391,8 +1637,7 @@ def resolve_diplomatic_mission(origin: str, destination: str) -> str:
                 "Email: visa.newyork@mea.gov.in | Website: indiacgny.org\n"
                 "(Note: The Embassy of India to the United States is in the capital, Washington DC: 2107 Massachusetts Ave NW)."
             )
-        # UAE: Dubai (Commercial Hub) vs Abu Dhabi (Capital)
-        elif "dubai" in dest_lower:
+        elif _word_match("dubai", dest_lower):
             return (
                 "Consulate General of India, Dubai (Commercial Hub):\n"
                 "Address: Al Hamriya, Diplomatic Enclave, Bur Dubai, Dubai, UAE.\n"
@@ -1400,8 +1645,7 @@ def resolve_diplomatic_mission(origin: str, destination: str) -> str:
                 "Website: cgidubai.gov.in\n"
                 "(Note: The Embassy of India to the UAE is in the capital, Abu Dhabi: Plot W-59, Diplomatic Area, Embassies District)."
             )
-        # Italy: Rome (Capital)
-        elif "rome" in dest_lower or "italy" in dest_lower:
+        elif norm_dest == "italy" or any(_word_match(w, dest_lower) for w in ["rome", "italy"]):
             return (
                 "Embassy of India, Rome (Capital Mission):\n"
                 "Address: Via Venti Settembre, 5, 00187 Rome, Italy.\n"
@@ -1409,19 +1653,19 @@ def resolve_diplomatic_mission(origin: str, destination: str) -> str:
                 "Email: cons.rome@mea.gov.in | Website: indianembassyrome.gov.it"
             )
 
-    # General Fallback
-    dest_clean = destination.strip().title()
+    dest_clean = destination.strip()
     return (
         f"Diplomatic Representation for travelers in {dest_clean}:\n"
         f"Consular assistance is coordinated through your home country's Embassy (in the capital city) or Consulate General (in regional commercial centers).\n"
         f"Always carry registered copies of your passport, entry visa, and travel insurance details."
     )
 
+
 def get_authentic_destination(destination: str) -> Optional[Dict[str, Any]]:
     """Resolves authentic destination dataset if cataloged, else None."""
     dest_lower = (destination or "").lower()
     for key, data in AUTHENTIC_DESTINATIONS.items():
-        if key in dest_lower:
+        if _word_match(key, dest_lower):
             return data
     return None
 

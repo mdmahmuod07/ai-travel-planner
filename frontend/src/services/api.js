@@ -11,7 +11,7 @@ export async function fetchPresets() {
   }
 }
 
-export async function generatePlanStream(requestData, onLog, onResult, onError) {
+export async function generatePlanStream(requestData, onLog, onResult, onError, signal) {
   try {
     const response = await fetch(`${API_BASE}/plan/stream`, {
       method: 'POST',
@@ -19,6 +19,7 @@ export async function generatePlanStream(requestData, onLog, onResult, onError) 
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(requestData),
+      signal,
     });
 
     if (!response.ok) {
@@ -58,7 +59,14 @@ export async function generatePlanStream(requestData, onLog, onResult, onError) 
       }
     }
   } catch (err) {
-    onError(err.message || 'Network connection failed');
+    if (err?.name === 'AbortError') {
+      return;
+    }
+    const rawMsg = String(err?.message || '');
+    const friendly = /failed to fetch|networkerror|load failed|status 502|status 503/i.test(rawMsg)
+      ? 'Could not reach the planner server (port 8000). Make sure the backend is running via start_app.bat and click Try Again.'
+      : rawMsg || 'Connection interrupted. Please try again.';
+    onError(friendly);
   }
 }
 

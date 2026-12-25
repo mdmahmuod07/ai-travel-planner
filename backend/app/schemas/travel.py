@@ -4,6 +4,13 @@ from pydantic import BaseModel, Field
 class TravelRequest(BaseModel):
     destination: str = Field(..., example="Tokyo, Japan")
     origin: Optional[str] = Field("New York, USA", example="New York, USA")
+    origin_lat: Optional[float] = None
+    origin_lng: Optional[float] = None
+    origin_country: Optional[str] = None
+    destination_lat: Optional[float] = None
+    destination_lng: Optional[float] = None
+    destination_country: Optional[str] = None
+    destination_timezone: Optional[str] = None
     start_date: Optional[str] = Field(None, example="2026-10-10")
     end_date: Optional[str] = Field(None, example="2026-10-17")
     duration_days: int = Field(5, ge=1, le=30, example=5)
@@ -32,6 +39,7 @@ class ActivityItem(BaseModel):
     search_query: Optional[str] = None  # e.g. "Hagia Sophia, Sultanahmet, Istanbul"
     lat: Optional[float] = None
     lng: Optional[float] = None
+    locked: Optional[bool] = False
 
 class DayItinerary(BaseModel):
     day_number: int
@@ -101,16 +109,27 @@ class AgentStepLog(BaseModel):
 class TravelPlanResponse(BaseModel):
     trip_id: str
     destination: str
+    origin: Optional[str] = None
+    start_date: Optional[str] = None
     duration_days: int
     overview: str
     best_time_to_visit: str
     itinerary: List[DayItinerary]
     accommodations: List[AccommodationOption]
+    accommodation_tiers: Optional[Dict[str, List[AccommodationOption]]] = None
     dining: List[RestaurantRecommendation]
     budget_breakdown: BudgetBreakdown
     packing_checklist: List[PackingCategory]
     travel_tips: TravelSafetyTips
     agent_logs: List[AgentStepLog] = []
+    execution_mode: Optional[str] = None
+    guardrail_report: Optional[Dict[str, Any]] = None
+    center_coords: Optional[List[float]] = None
+    destination_country: Optional[str] = None
+    destination_timezone: Optional[str] = None
+    is_cataloged_destination: Optional[bool] = None
+    geo_source: Optional[str] = None
+    extra_landmarks: Optional[List[Dict[str, Any]]] = None
 
 TripPlan = TravelPlanResponse
 
